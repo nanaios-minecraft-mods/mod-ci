@@ -1,0 +1,28 @@
+# ワークフローの書き方の確認（actionlint と shellcheck）
+name: Lint
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install actionlint and shellcheck
+        run: pipx install actionlint-py==1.7.12.25 && pipx inject actionlint-py shellcheck-py --include-apps
+
+      - name: Run actionlint
+        run: actionlint -color .github/workflows/*.yml examples/*.yml

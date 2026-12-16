@@ -1,0 +1,11 @@
+# Action の更新 PR はこのリポジトリにだけ来ます（各 Mod のリポジトリは @v1 を指すだけなので、直す必要がありません）
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns:
+          - '*'

@@ -1,0 +1,462 @@
+# Modrinth・CurseForge・GitHub Releases への自動公開（共通ワークフロー）
+#
+# 各 Mod のリポジトリの .github/workflows/publish.yml から、release/<MC> ブランチへの push と手動実行で呼びます。
+# 使い方は README.md を見てください。
+# - バージョン: gradle.properties の mod_version。ローダーと Java のバージョンも gradle.properties から決めます。
+# - 公開先の Minecraft のバージョン: ブランチ名 release/<MC> の <MC>。gradle.properties の minecraft_version と違えば止めます。
+# - 更新履歴: CHANGELOG.md の「## <mod_version>」の節。無いときは何も公開せずに失敗します。
+# - 公開済みの判定: modrinth-id があれば、そのローダー・Minecraft バージョンの版が Modrinth にあるかで、無ければ GitHub Release
+#   があるかで確かめます。公開済みなら何もしないので、mod_version を上げずに push しても二重には公開されません。
+# - 公開の順番: Modrinth → GitHub Release → CurseForge。公開済みの目印になる所から先に出します。
+# - CurseForge 側は確かめません。CurseForge にだけ同じ番号の版があると、もう1つできます。必ず mod_version を上げてください。
+# - GitHub Release のタグは v<MC>-<mod_version> です（mod_version が <MC>- で始まるときは v<mod_version>）。
+#
+# 途中で失敗したとき（Modrinth には出たが CurseForge で失敗した、など）は、Actions タブの「Run workflow」で
+# ブランチに release/<MC> を選び、まだ公開されていない所だけにチェックを入れて実行してください。
+#
+# 必要なシークレット（組織シークレットで、公開するリポジトリに許可する）:
+# - MODRINTH_TOKEN: Modrinth の Personal Access Token（権限は Create versions だけでよい）
+# - CURSEFORGE_TOKEN: CurseForge の API トークン（https://authors.curseforge.com/#/settings/api-tokens）
+name: Publish
+
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: 表示名。Modrinth の版の名前は「<name> <mod_version>」になる
+        type: string
+        required: true
+      github-name:
+        description: GitHub Release の名前の頭。空なら name。Release の名前は「<github-name> <MC>-<mod_version>」になる
+        type: string
+        default: ''
+      modrinth-id:
+        description: Modrinth のプロジェクト ID。空なら Modrinth には公開しない
+        type: string
+        default: ''
+      curseforge-id:
+        description: CurseForge のプロジェクト ID。空なら CurseForge には公開しない
+        type: string
+        default: ''
+      dependencies:
+        description: 依存関係（mc-publish の dependencies の書き方で、1行に1つ）
+        type: string
+        default: ''
+      mod-environment:
+        description: クライアント・サーバーのどちらで必要か（mc-publish の environment）
+        type: string
+        default: client | server
+      java-version:
+        description: Java のバージョン。空なら minecraft_version から決める
+        type: string
+        default: ''
+      jar-name:
+        description: 公開する jar のファイル名。空なら <mod_id>-<mod_version>.jar と <mod_id>-<MC>-<mod_version>.jar から探す
+        type: string
+        default: ''
+      manual-modrinth:
+        description: 手動実行で Modrinth に公開する
+        type: boolean
+        default: false
+      manual-curseforge:
+        description: 手動実行で CurseForge に公開する
+        type: boolean
+        default: false
+      manual-github:
+        description: 手動実行で GitHub Release を作成する
+        type: boolean
+        default: false
+    secrets:
+      MODRINTH_TOKEN:
+        required: false
+      CURSEFORGE_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Check
+    # 手動実行でも release/* 以外からは公開しない
+    if: startsWith(github.ref, 'refs/heads/release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mod_id: ${{ steps.mod.outputs.mod_id }}
+      version: ${{ steps.mod.outputs.version }}
+      minecraft: ${{ steps.mod.outputs.minecraft }}
+      loader: ${{ steps.mod.outputs.loader }}
+      java: ${{ steps.mod.outputs.java }}
+      gradle_version: ${{ steps.mod.outputs.gradle_version }}
+      release_version: ${{ steps.mod.outputs.release_version }}
+      tag: ${{ steps.mod.outputs.tag }}
+      modrinth: ${{ steps.targets.outputs.modrinth }}
+      curseforge: ${{ steps.targets.outputs.curseforge }}
+      github: ${{ steps.targets.outputs.github }}
+      publish: ${{ steps.targets.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read project settings
+        id: mod
+        env:
+          JAVA_INPUT: ${{ inputs.java-version }}
+        run: |
+          prop() {
+            tr -d '\r' < gradle.properties | sed -n "/^$1[[:space:]]*=/{s/^[^=]*=[[:space:]]*//;s/[[:space:]]*\$//;p;q;}"
+          }
+          mod_id="$(prop mod_id)"
+          version="$(prop mod_version)"
+          mc="$(prop minecraft_version)"
+          # gradlew や gradle-wrapper.jar が無いリポジトリもあるので、Gradle のバージョンは wrapper の設定から読む
+          gradle_version="$(tr -d '\r' < gradle/wrapper/gradle-wrapper.properties | sed -nE 's#^distributionUrl=.*/gradle-(.+)-(bin|all)\.zip$#\1#p')"
+          if [ -z "$mod_id" ] || [ -z "$version" ] || [ -z "$mc" ] || [ -z "$gradle_version" ]; then
+            echo "::error::gradle.properties の mod_id・mod_version・minecraft_version か、gradle-wrapper.properties の Gradle のバージョンを読み取れませんでした。"
+            exit 1
+          fi
+
+          # ローダーは gradle.properties に neo_version と forge_version のどちらがあるかで見分ける
+          if [ -n "$(prop neo_version)" ]; then
+            loader=neoforge
+          elif [ -n "$(prop forge_version)" ]; then
+            loader=forge
+          else
+            echo "::error::gradle.properties に neo_version も forge_version も無いので、ローダーを決められません。"
+            exit 1
+          fi
+
+          # Java は入力が無ければ Minecraft のバージョンから決める
+          java="$JAVA_INPUT"
+          if [ -z "$java" ]; then
+            IFS=. read -r major minor patch <<< "$mc"
+            patch="${patch:-0}"
+            if ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]]; then
+              echo "::error::minecraft_version (${mc}) から Java のバージョンを決められません。java-version を指定してください。"
+              exit 1
+            fi
+            if [ "$major" -ge 26 ]; then
+              java=25 # 26.1 以降（年で数える版番号）
+            elif [ "$major" -ne 1 ]; then
+              echo "::error::minecraft_version (${mc}) から Java のバージョンを決められません。java-version を指定してください。"
+              exit 1
+            elif [ "$minor" -le 16 ]; then
+              java=8
+            elif [ "$minor" -eq 17 ]; then
+              java=16
+            elif [ "$minor" -lt 20 ] || { [ "$minor" -eq 20 ] && [ "$patch" -le 4 ]; }; then
+              java=17
+            else
+              java=21
+            fi
+          fi
+
+          # タグと GitHub Release の名前に使う版。mod_version が Minecraft のバージョンで始まるとき（1.20.1-1.2.5 など）は付け足さない
+          case "$version" in
+            "$mc"-*) release_version="$version" ;;
+            *) release_version="${mc}-${version}" ;;
+          esac
+          tag="v${release_version}"
+
+          echo "mod_id=$mod_id, version=$version, minecraft=$mc, loader=$loader, java=$java, gradle=$gradle_version, tag=$tag"
+          {
+            echo "mod_id=$mod_id"
+            echo "version=$version"
+            echo "minecraft=$mc"
+            echo "loader=$loader"
+            echo "java=$java"
+            echo "gradle_version=$gradle_version"
+            echo "release_version=$release_version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the branch
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          MC: ${{ steps.mod.outputs.minecraft }}
+        run: |
+          target="${REF_NAME#release/}"
+          if [ "$target" != "$MC" ]; then
+            echo "::error file=gradle.properties::minecraft_version (${MC}) がブランチ ${REF_NAME} と合いません。"
+            exit 1
+          fi
+
+      - name: Decide where to publish
+        id: targets
+        env:
+          VERSION: ${{ steps.mod.outputs.version }}
+          MC: ${{ steps.mod.outputs.minecraft }}
+          LOADER: ${{ steps.mod.outputs.loader }}
+          TAG: ${{ steps.mod.outputs.tag }}
+          MODRINTH_ID: ${{ inputs.modrinth-id }}
+          CURSEFORGE_ID: ${{ inputs.curseforge-id }}
+          GH_TOKEN: ${{ github.token }}
+          MANUAL: ${{ github.event_name == 'workflow_dispatch' }}
+          WANT_MODRINTH: ${{ inputs.manual-modrinth }}
+          WANT_CURSEFORGE: ${{ inputs.manual-curseforge }}
+          WANT_GITHUB: ${{ inputs.manual-github }}
+          HAS_MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN != '' }}
+          HAS_CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN != '' }}
+        run: |
+          has_modrinth=false
+          has_curseforge=false
+          [ -n "$MODRINTH_ID" ] && has_modrinth=true
+          [ -n "$CURSEFORGE_ID" ] && has_curseforge=true
+
+          # このローダー・Minecraft バージョンの版に、同じバージョン番号があるか
+          on_modrinth=false
+          if [ "$has_modrinth" = true ]; then
+            if ! versions="$(curl -sS --fail -G \
+              -A "${GITHUB_REPOSITORY} publish workflow (GitHub Actions)" \
+              --data-urlencode "loaders=[\"${LOADER}\"]" \
+              --data-urlencode "game_versions=[\"${MC}\"]" \
+              "https://api.modrinth.com/v2/project/${MODRINTH_ID}/version")"; then
+              echo "::error::Modrinth の確認に失敗しました。"
+              exit 1
+            fi
+            if ! on_modrinth="$(jq -r --arg v "$VERSION" 'any(.[]; .version_number == $v)' <<< "$versions")"; then
+              echo "::error::Modrinth の応答を読み取れませんでした。"
+              exit 1
+            fi
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            on_github=true
+          else
+            on_github=false
+          fi
+
+          # 公開済みの目印: Modrinth に公開するなら Modrinth、しないなら GitHub Release
+          if [ "$has_modrinth" = true ]; then
+            published="$on_modrinth"
+          else
+            published="$on_github"
+          fi
+
+          if [ "$MANUAL" = true ]; then
+            modrinth="$WANT_MODRINTH"
+            curseforge="$WANT_CURSEFORGE"
+            github="$WANT_GITHUB"
+            if [ "$modrinth" = true ] && [ "$has_modrinth" != true ]; then
+              echo "::error::modrinth-id が無いので、Modrinth には公開できません。"
+              exit 1
+            fi
+            if [ "$curseforge" = true ] && [ "$has_curseforge" != true ]; then
+              echo "::error::curseforge-id が無いので、CurseForge には公開できません。"
+              exit 1
+            fi
+            if [ "$modrinth" = true ] && [ "$on_modrinth" = true ]; then
+              echo "::error::${VERSION} (${LOADER} ${MC}) は Modrinth に公開済みです。Modrinth のチェックを外して実行してください。"
+              exit 1
+            fi
+          elif [ "$published" = true ]; then
+            echo "::notice::${VERSION} (${LOADER} ${MC}) は公開済みなので、何もしません。公開するには mod_version を上げてください。"
+            modrinth=false
+            curseforge=false
+            github=false
+          else
+            modrinth="$has_modrinth"
+            curseforge="$has_curseforge"
+            github=true
+          fi
+
+          if [ "$github" = true ] && [ "$on_github" = true ]; then
+            echo "::notice::GitHub Release ${TAG} は既にあるので、作成しません。"
+            github=false
+          fi
+
+          if [ "$modrinth" = true ] && [ "$HAS_MODRINTH_TOKEN" != true ]; then
+            echo "::error::シークレット MODRINTH_TOKEN がありません。組織シークレットでこのリポジトリに許可されているか確かめてください。"
+            exit 1
+          fi
+          if [ "$curseforge" = true ] && [ "$HAS_CURSEFORGE_TOKEN" != true ]; then
+            echo "::error::シークレット CURSEFORGE_TOKEN がありません。組織シークレットでこのリポジトリに許可されているか確かめてください。"
+            exit 1
+          fi
+
+          if [ "$modrinth" = true ] || [ "$curseforge" = true ] || [ "$github" = true ]; then
+            publish=true
+          else
+            publish=false
+          fi
+          echo "modrinth=$modrinth, curseforge=$curseforge, github=$github"
+          {
+            echo "modrinth=$modrinth"
+            echo "curseforge=$curseforge"
+            echo "github=$github"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+
+  # ビルドするジョブには公開用のトークンを渡さない
+  build:
+    name: Build
+    needs: check
+    if: needs.check.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MOD_ID: ${{ needs.check.outputs.mod_id }}
+      VERSION: ${{ needs.check.outputs.version }}
+      MC: ${{ needs.check.outputs.minecraft }}
+      JAR_NAME: ${{ inputs.jar-name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Extract changelog
+        run: |
+          if [ ! -f CHANGELOG.md ]; then
+            echo "::error::CHANGELOG.md がありません。"
+            exit 1
+          fi
+          mkdir -p dist
+          # 「## <version>」（「## [<version>]」でも可）の次の行から、次の「## 」見出しの手前までを取り出す
+          tr -d '\r' < CHANGELOG.md | awk -v v="$VERSION" '
+            $1 == "##" { if (found) exit; if ($2 == v || $2 == "[" v "]") { found = 1; next } }
+            found { lines[++n] = $0 }
+            END {
+              s = 1; while (s <= n && lines[s] ~ /^[ \t]*$/) s++
+              e = n; while (e >= s && lines[e] ~ /^[ \t]*$/) e--
+              for (i = s; i <= e; i++) print lines[i]
+            }' > dist/CHANGELOG.md
+          if [ ! -s dist/CHANGELOG.md ]; then
+            echo "::error file=CHANGELOG.md::CHANGELOG.md に「## ${VERSION}」の節が無いか、中身が空です。"
+            exit 1
+          fi
+          cat dist/CHANGELOG.md
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ needs.check.outputs.java }}
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ needs.check.outputs.gradle_version }}
+          cache-read-only: true
+
+      - name: Build
+        run: gradle build --stacktrace
+
+      - name: Collect the jar
+        run: |
+          if [ -n "$JAR_NAME" ]; then
+            candidates=("build/libs/${JAR_NAME}")
+          else
+            # build.gradle の archivesName が mod_id のときと「mod_id-Minecraft のバージョン」のときの両方を探す
+            candidates=("build/libs/${MOD_ID}-${VERSION}.jar" "build/libs/${MOD_ID}-${MC}-${VERSION}.jar")
+          fi
+          found=()
+          for c in "${candidates[@]}"; do
+            if [ -f "$c" ]; then
+              found+=("$c")
+            fi
+          done
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error::公開する jar を1つに決められませんでした（探した名前: ${candidates[*]}）。jar-name で指定してください。"
+            ls -l build/libs
+            exit 1
+          fi
+          cp "${found[0]}" dist/
+          ls -l dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # GitHub Release とタグの作成
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: dist
+
+      - name: Find the jar
+        id: jar
+        run: |
+          shopt -s nullglob
+          jars=(dist/*.jar)
+          if [ "${#jars[@]}" -ne 1 ]; then
+            echo "::error::dist に jar が1つだけあるはずですが、${#jars[@]} 個ありました。"
+            exit 1
+          fi
+          {
+            echo "path=${jars[0]}"
+            echo "name=$(basename "${jars[0]}")"
+          } >> "$GITHUB_OUTPUT"
+
+      # 公開用のトークンを渡すので、サードパーティの Action はコミットで固定する
+      - name: Modrinth
+        id: modrinth
+        if: needs.check.outputs.modrinth == 'true'
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          modrinth-id: ${{ inputs.modrinth-id }}
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          modrinth-featured: false # これまでのバージョンと同じく Featured にしない
+          modrinth-unfeature-mode: none # ほかのバージョンの Featured も外さない
+          files: ${{ steps.jar.outputs.path }}
+          name: ${{ inputs.name }} ${{ needs.check.outputs.version }}
+          version: ${{ needs.check.outputs.version }}
+          changelog-file: dist/CHANGELOG.md
+          loaders: ${{ needs.check.outputs.loader }}
+          game-versions: ${{ needs.check.outputs.minecraft }}
+          environment: ${{ inputs.mod-environment }}
+          java: ${{ needs.check.outputs.java }}
+          dependencies: ${{ inputs.dependencies }}
+
+      - name: GitHub Release
+        id: github
+        if: needs.check.outputs.github == 'true'
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          github-token: ${{ github.token }}
+          github-tag: ${{ needs.check.outputs.tag }}
+          github-commitish: ${{ github.sha }}
+          files: ${{ steps.jar.outputs.path }}
+          name: ${{ inputs.github-name || inputs.name }} ${{ needs.check.outputs.release_version }}
+          version: ${{ needs.check.outputs.version }}
+          changelog-file: dist/CHANGELOG.md
+          loaders: ${{ needs.check.outputs.loader }}
+          game-versions: ${{ needs.check.outputs.minecraft }}
+          java: ${{ needs.check.outputs.java }}
+
+      - name: CurseForge
+        id: curseforge
+        if: needs.check.outputs.curseforge == 'true'
+        uses: Kira-NT/mc-publish@c23376546a97f5ba7984e94445da359459b14419 # v3.3.2
+        with:
+          curseforge-id: ${{ inputs.curseforge-id }}
+          curseforge-token: ${{ secrets.CURSEFORGE_TOKEN }}
+          files: ${{ steps.jar.outputs.path }}
+          name: ${{ steps.jar.outputs.name }} # CurseForge の表示名はこれまでどおりファイル名
+          version: ${{ needs.check.outputs.version }}
+          changelog-file: dist/CHANGELOG.md
+          loaders: ${{ needs.check.outputs.loader }}
+          game-versions: ${{ needs.check.outputs.minecraft }}
+          environment: ${{ inputs.mod-environment }}
+          java: ${{ needs.check.outputs.java }}
+          dependencies: ${{ inputs.dependencies }}
+
+      - name: Explain how to retry
+        if: failure()
+        env:
+          MODRINTH: ${{ steps.modrinth.outcome }}
+          GITHUB_RELEASE: ${{ steps.github.outcome }}
+          CURSEFORGE: ${{ steps.curseforge.outcome }}
+        run: |
+          echo "::error::公開の途中で失敗しました（Modrinth: ${MODRINTH:-skipped}, GitHub Release: ${GITHUB_RELEASE:-skipped}, CurseForge: ${CURSEFORGE:-skipped}）。Actions の「Run workflow」で同じ release ブランチを選び、success になっていない所だけにチェックを入れて実行し直してください。"

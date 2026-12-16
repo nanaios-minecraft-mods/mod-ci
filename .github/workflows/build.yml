@@ -1,0 +1,191 @@
+# Mod のビルド確認（共通ワークフロー）
+#
+# 各 Mod のリポジトリの .github/workflows/build.yml から呼びます。使い方は README.md を見てください。
+# - gradle.properties から mod_id・mod_version・minecraft_version とローダーを読み、Java のバージョンを決めます。
+# - Gradle は gradle-wrapper.properties と同じバージョンを setup-gradle で用意します（gradlew は使いません）。
+# - release/<MC> 宛ての PR では、公開前のチェック（ブランチ名と minecraft_version、公開済みかどうか、CHANGELOG）もします。
+# 公開用のトークンは使いません。
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: Java のバージョン。空なら minecraft_version から決める
+        type: string
+        default: ''
+      modrinth-id:
+        description: Modrinth のプロジェクト ID。release/* 宛ての PR で公開済みかどうかを確かめるのに使う。空なら GitHub Release で確かめる
+        type: string
+        default: ''
+      gradle-args:
+        description: gradle に渡す引数
+        type: string
+        default: build --stacktrace
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Read project settings
+        id: mod
+        env:
+          JAVA_INPUT: ${{ inputs.java-version }}
+        run: |
+          prop() {
+            tr -d '\r' < gradle.properties | sed -n "/^$1[[:space:]]*=/{s/^[^=]*=[[:space:]]*//;s/[[:space:]]*\$//;p;q;}"
+          }
+          mod_id="$(prop mod_id)"
+          version="$(prop mod_version)"
+          mc="$(prop minecraft_version)"
+          # gradlew や gradle-wrapper.jar が無いリポジトリもあるので、Gradle のバージョンは wrapper の設定から読む
+          gradle_version="$(tr -d '\r' < gradle/wrapper/gradle-wrapper.properties | sed -nE 's#^distributionUrl=.*/gradle-(.+)-(bin|all)\.zip$#\1#p')"
+          if [ -z "$mod_id" ] || [ -z "$version" ] || [ -z "$mc" ] || [ -z "$gradle_version" ]; then
+            echo "::error::gradle.properties の mod_id・mod_version・minecraft_version か、gradle-wrapper.properties の Gradle のバージョンを読み取れませんでした。"
+            exit 1
+          fi
+
+          # ローダーは gradle.properties に neo_version と forge_version のどちらがあるかで見分ける
+          if [ -n "$(prop neo_version)" ]; then
+            loader=neoforge
+          elif [ -n "$(prop forge_version)" ]; then
+            loader=forge
+          else
+            echo "::error::gradle.properties に neo_version も forge_version も無いので、ローダーを決められません。"
+            exit 1
+          fi
+
+          # Java は入力が無ければ Minecraft のバージョンから決める
+          java="$JAVA_INPUT"
+          if [ -z "$java" ]; then
+            IFS=. read -r major minor patch <<< "$mc"
+            patch="${patch:-0}"
+            if ! [[ "$major" =~ ^[0-9]+$ && "$minor" =~ ^[0-9]+$ && "$patch" =~ ^[0-9]+$ ]]; then
+              echo "::error::minecraft_version (${mc}) から Java のバージョンを決められません。java-version を指定してください。"
+              exit 1
+            fi
+            if [ "$major" -ge 26 ]; then
+              java=25 # 26.1 以降（年で数える版番号）
+            elif [ "$major" -ne 1 ]; then
+              echo "::error::minecraft_version (${mc}) から Java のバージョンを決められません。java-version を指定してください。"
+              exit 1
+            elif [ "$minor" -le 16 ]; then
+              java=8
+            elif [ "$minor" -eq 17 ]; then
+              java=16
+            elif [ "$minor" -lt 20 ] || { [ "$minor" -eq 20 ] && [ "$patch" -le 4 ]; }; then
+              java=17
+            else
+              java=21
+            fi
+          fi
+
+          # タグと GitHub Release の名前に使う版。mod_version が Minecraft のバージョンで始まるとき（1.20.1-1.2.5 など）は付け足さない
+          case "$version" in
+            "$mc"-*) release_version="$version" ;;
+            *) release_version="${mc}-${version}" ;;
+          esac
+          tag="v${release_version}"
+
+          echo "mod_id=$mod_id, version=$version, minecraft=$mc, loader=$loader, java=$java, gradle=$gradle_version, tag=$tag"
+          {
+            echo "mod_id=$mod_id"
+            echo "version=$version"
+            echo "minecraft=$mc"
+            echo "loader=$loader"
+            echo "java=$java"
+            echo "gradle_version=$gradle_version"
+            echo "release_version=$release_version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check before release
+        if: github.event_name == 'pull_request' && startsWith(github.base_ref, 'release/')
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          MODRINTH_ID: ${{ inputs.modrinth-id }}
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.mod.outputs.version }}
+          MC: ${{ steps.mod.outputs.minecraft }}
+          LOADER: ${{ steps.mod.outputs.loader }}
+          TAG: ${{ steps.mod.outputs.tag }}
+        run: |
+          target="${BASE_REF#release/}"
+          if [ "$target" != "$MC" ]; then
+            echo "::error file=gradle.properties::minecraft_version (${MC}) が PR 先のブランチ ${BASE_REF} と合いません。"
+            exit 1
+          fi
+
+          # 公開済みの目印: Modrinth があればこのローダー・Minecraft バージョンの版、無ければ GitHub Release
+          if [ -n "$MODRINTH_ID" ]; then
+            if ! versions="$(curl -sS --fail -G \
+              -A "${GITHUB_REPOSITORY} build workflow (GitHub Actions)" \
+              --data-urlencode "loaders=[\"${LOADER}\"]" \
+              --data-urlencode "game_versions=[\"${MC}\"]" \
+              "https://api.modrinth.com/v2/project/${MODRINTH_ID}/version")"; then
+              echo "::error::Modrinth の確認に失敗しました。"
+              exit 1
+            fi
+            published="$(jq -r --arg v "$VERSION" 'any(.[]; .version_number == $v)' <<< "$versions")"
+          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            published=true
+          else
+            published=false
+          fi
+          if [ "$published" = true ]; then
+            echo "::warning::${VERSION} (${LOADER} ${MC}) は公開済みです。このままマージしても何も公開されません。公開するなら mod_version を上げてください。"
+            exit 0
+          fi
+
+          if [ ! -f CHANGELOG.md ]; then
+            echo "::error::CHANGELOG.md がありません。"
+            exit 1
+          fi
+          mkdir -p dist
+          # 「## <version>」（「## [<version>]」でも可）の次の行から、次の「## 」見出しの手前までを取り出す
+          tr -d '\r' < CHANGELOG.md | awk -v v="$VERSION" '
+            $1 == "##" { if (found) exit; if ($2 == v || $2 == "[" v "]") { found = 1; next } }
+            found { lines[++n] = $0 }
+            END {
+              s = 1; while (s <= n && lines[s] ~ /^[ \t]*$/) s++
+              e = n; while (e >= s && lines[e] ~ /^[ \t]*$/) e--
+              for (i = s; i <= e; i++) print lines[i]
+            }' > dist/CHANGELOG.md
+          if [ ! -s dist/CHANGELOG.md ]; then
+            echo "::error file=CHANGELOG.md::CHANGELOG.md に「## ${VERSION}」の節が無いか、中身が空です。"
+            exit 1
+          fi
+          echo "::notice::マージすると ${VERSION} (${LOADER} ${MC}) が公開されます。"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: ${{ steps.mod.outputs.java }}
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: ${{ steps.mod.outputs.gradle_version }}
+          # 初期設定ではデフォルトブランチでしかキャッシュを書かないので、MC バージョンごとの開発ブランチでも書く
+          cache-read-only: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/release/') }}
+
+      - name: Build
+        env:
+          GRADLE_ARGS: ${{ inputs.gradle-args }}
+        run: |
+          read -ra args <<< "$GRADLE_ARGS"
+          gradle "${args[@]}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: jar
+          path: build/libs/*.jar
+          if-no-files-found: error

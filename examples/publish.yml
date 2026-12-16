@@ -1,0 +1,51 @@
+# Modrinth・CurseForge・GitHub Releases への自動公開（中身は nanaios-minecraft-mods/mod-ci の共通ワークフロー）
+#
+# release/<MC> ブランチに push されると（<MC> の開発ブランチをマージしたときなど）、ビルドして公開します。
+# 版番号は gradle.properties の mod_version、更新履歴は CHANGELOG.md の「## <mod_version>」の節です。
+# 公開済みの版なら何もしません。途中で失敗したときは「Run workflow」で release/<MC> を選び、
+# まだ公開されていない所だけにチェックを入れて実行してください。
+name: Publish
+
+on:
+  push:
+    branches:
+      - 'release/**'
+  workflow_dispatch:
+    inputs:
+      modrinth:
+        description: Modrinth に公開する
+        type: boolean
+        default: false
+      curseforge:
+        description: CurseForge に公開する
+        type: boolean
+        default: false
+      github:
+        description: GitHub Release を作成する
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    uses: nanaios-minecraft-mods/mod-ci/.github/workflows/publish.yml@v1
+    permissions:
+      contents: write # GitHub Release とタグの作成
+    with:
+      name: '[TaCZ] Example Mod'
+      modrinth-id: XXXXXXXX
+      curseforge-id: '0000000'
+      dependencies: |
+        tacz(required){modrinth:timeless-and-classics-zero}{curseforge:timeless-and-classics-zero}
+      manual-modrinth: ${{ inputs.modrinth == true }}
+      manual-curseforge: ${{ inputs.curseforge == true }}
+      manual-github: ${{ inputs.github == true }}
+    secrets:
+      MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+      CURSEFORGE_TOKEN: ${{ secrets.CURSEFORGE_TOKEN }}
